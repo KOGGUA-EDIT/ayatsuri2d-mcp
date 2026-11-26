@@ -1,0 +1,13 @@
+[package]
+name = "ayatsuri2d-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "Native MCP server for Ayatsuri2D — full read, edit, soft-falloff deform, keyform prune/mirror/4-corner, and .aom/.cmo3/.moc3 export."
+
+[dependencies]
+ayatsuri-format = { path = "../ayatsuri_2d/crates/format" }
+ayatsuri-core = { path = "../ayatsuri_2d/crates/core" }
+ayatsuri-import = { path = "../ayatsuri_2d/crates/import", features = ["documents"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_bytes = "0.11"
