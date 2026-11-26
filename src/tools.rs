@@ -304,6 +304,31 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["id", "meshes"]
             }
+        },
+        {
+            "name": "inspect_mesh_topology",
+            "description": "Inspect an ArtMesh's triangle topology: counts triangles, checks winding consistency (backface-culled flipped triangles), detects interior holes (extra boundary loops), and reports double-sided flag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mesh": { "description": "Mesh index, id, or display name." }
+                },
+                "required": ["mesh"]
+            }
+        },
+        {
+            "name": "repair_mesh_topology",
+            "description": "Repair an ArtMesh's triangle topology without moving any vertices or breaking keyforms: fixes flipped-winding triangles, fills interior polygon holes, and optionally enables double-sided rendering.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mesh": { "description": "Mesh index, id, or display name." },
+                    "fix_winding": { "type": "boolean", "default": true },
+                    "fill_holes": { "type": "boolean", "default": true },
+                    "double_sided": { "type": "boolean", "description": "Optional: explicitly set DOUBLE_SIDED flag on the mesh." }
+                },
+                "required": ["mesh"]
+            }
         }
     ])
 }
@@ -930,6 +955,21 @@ pub fn call_tool(
                 .ok_or("failed to create warp deformer (check that meshes share a compatible parent)")?;
             Ok(json!({ "deformer_index": idx, "id": id, "rows": rows, "cols": cols }))
         }
+        "inspect_mesh_topology" => {
+            let mi = s.resolve_mesh(args.get("mesh").ok_or("missing 'mesh'")?)?;
+            let m = &s.model().art_meshes[mi];
+            let report = analyze_topology(m);
+            Ok(report)
+        }
+        "repair_mesh_topology" => {
+            let mi = s.resolve_mesh(args.get("mesh").ok_or("missing 'mesh'")?)?;
+            let fix_winding = args.get("fix_winding").and_then(|v| v.as_bool()).unwrap_or(true);
+            let fill_holes = args.get("fill_holes").and_then(|v| v.as_bool()).unwrap_or(true);
+            let double_sided = args.get("double_sided").and_then(|v| v.as_bool());
+            let m = &mut s.model_mut().art_meshes[mi];
+            let res = repair_topology(m, fix_winding, fill_holes, double_sided);
+            Ok(res)
+        }
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -992,5 +1032,207 @@ fn build_cdi3(s: &Session) -> Value {
         "Parameters": params,
         "ParameterGroups": [],
         "Parts": parts
+    })
+}
+
+fn tri_area2(coords: &[f32], a: u16, b: u16, c: u16) -> f32 {
+    let get = |i: u16| -> (f32, f32) {
+        let k = i as usize * 2;
+        (
+            coords.get(k).copied().unwrap_or(0.0),
+            coords.get(k + 1).copied().unwrap_or(0.0),
+        )
+    };
+    let (ax, ay) = get(a);
+    let (bx, by) = get(b);
+    let (cx, cy) = get(c);
+    (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+}
+
+fn loop_area(coords: &[f32], lp: &[u16]) -> f32 {
+    let n = lp.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        let a = lp[i] as usize * 2;
+        let b = lp[(i + 1) % n] as usize * 2;
+        let ax = coords.get(a).copied().unwrap_or(0.0);
+        let ay = coords.get(a + 1).copied().unwrap_or(0.0);
+        let bx = coords.get(b).copied().unwrap_or(0.0);
+        let by = coords.get(b + 1).copied().unwrap_or(0.0);
+        sum += ax * by - bx * ay;
+    }
+    (sum * 0.5).abs()
+}
+
+fn find_boundary_loops(indices: &[u16]) -> Vec<Vec<u16>> {
+    use std::collections::HashMap;
+    let mut edge_count: HashMap<(u16, u16), usize> = HashMap::new();
+    let mut directed: Vec<(u16, u16)> = Vec::new();
+    for tri in indices.chunks_exact(3) {
+        let es = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
+        for (u, v) in es {
+            let key = if u < v { (u, v) } else { (v, u) };
+            *edge_count.entry(key).or_insert(0) += 1;
+            directed.push((u, v));
+        }
+    }
+    let mut next_map: HashMap<u16, Vec<u16>> = HashMap::new();
+    for (u, v) in directed {
+        let key = if u < v { (u, v) } else { (v, u) };
+        if edge_count.get(&key).copied().unwrap_or(0) == 1 {
+            next_map.entry(u).or_default().push(v);
+        }
+    }
+    let mut loops = Vec::new();
+    while let Some(&start) = next_map.keys().min() {
+        let mut lp = Vec::new();
+        let mut cur = start;
+        for _ in 0..10000 {
+            lp.push(cur);
+            let next_opt = if let Some(vs) = next_map.get_mut(&cur) {
+                let v = vs.pop();
+                if vs.is_empty() {
+                    next_map.remove(&cur);
+                }
+                v
+            } else {
+                None
+            };
+            let Some(nxt) = next_opt else { break };
+            if nxt == start {
+                break;
+            }
+            cur = nxt;
+        }
+        if lp.len() >= 3 {
+            loops.push(lp);
+        }
+    }
+    loops
+}
+
+fn analyze_topology(m: &ayatsuri_format::model::ArtMesh) -> Value {
+    let tris = m.indices.len() / 3;
+    let mut uv_pos = 0usize;
+    let mut uv_neg = 0usize;
+    let mut uv_zero = 0usize;
+    let mut pos0_pos = 0usize;
+    let mut pos0_neg = 0usize;
+    let stride = (m.vertex_count as usize) * 2;
+    let pos0 = m.positions.get(0..stride).unwrap_or(&[]);
+
+    for tri in m.indices.chunks_exact(3) {
+        let au = tri_area2(&m.uvs, tri[0], tri[1], tri[2]);
+        if au > 1e-10 {
+            uv_pos += 1;
+        } else if au < -1e-10 {
+            uv_neg += 1;
+        } else {
+            uv_zero += 1;
+        }
+        let ap = tri_area2(pos0, tri[0], tri[1], tri[2]);
+        if ap > 1e-10 {
+            pos0_pos += 1;
+        } else if ap < -1e-10 {
+            pos0_neg += 1;
+        }
+    }
+
+    let mut loops = find_boundary_loops(&m.indices);
+    loops.sort_by(|a, b| {
+        loop_area(&m.uvs, b)
+            .partial_cmp(&loop_area(&m.uvs, a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let hole_loops: Vec<Value> = loops
+        .iter()
+        .skip(1)
+        .map(|lp| json!({ "vertices": lp, "uv_area": loop_area(&m.uvs, lp) }))
+        .collect();
+
+    let double_sided = (m.flags & ayatsuri_format::model::flags::DOUBLE_SIDED) != 0;
+    json!({
+        "id": m.id,
+        "vertex_count": m.vertex_count,
+        "triangle_count": tris,
+        "double_sided": double_sided,
+        "uv_winding": { "pos": uv_pos, "neg": uv_neg, "zero": uv_zero },
+        "pos0_winding": { "pos": pos0_pos, "neg": pos0_neg },
+        "boundary_loop_count": loops.len(),
+        "outer_loop_len": loops.first().map(|l| l.len()).unwrap_or(0),
+        "interior_holes": hole_loops
+    })
+}
+
+fn repair_topology(
+    m: &mut ayatsuri_format::model::ArtMesh,
+    fix_winding: bool,
+    fill_holes: bool,
+    double_sided: Option<bool>,
+) -> Value {
+    let mut uv_pos = 0usize;
+    let mut uv_neg = 0usize;
+    for tri in m.indices.chunks_exact(3) {
+        let a = tri_area2(&m.uvs, tri[0], tri[1], tri[2]);
+        if a > 1e-10 {
+            uv_pos += 1;
+        } else if a < -1e-10 {
+            uv_neg += 1;
+        }
+    }
+    let want_pos = uv_pos >= uv_neg;
+    let mut flipped_fixed = 0usize;
+    if fix_winding {
+        for tri in m.indices.chunks_exact_mut(3) {
+            let a = tri_area2(&m.uvs, tri[0], tri[1], tri[2]);
+            if (want_pos && a < -1e-10) || (!want_pos && a > 1e-10) {
+                tri.swap(1, 2);
+                flipped_fixed += 1;
+            }
+        }
+    }
+
+    let mut tris_added = 0usize;
+    if fill_holes {
+        let mut loops = find_boundary_loops(&m.indices);
+        loops.sort_by(|a, b| {
+            loop_area(&m.uvs, b)
+                .partial_cmp(&loop_area(&m.uvs, a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for hole in loops.into_iter().skip(1) {
+            if hole.len() < 3 {
+                continue;
+            }
+            // Fan triangulate hole (works cleanly for 3-gon and convex/star-shaped holes)
+            let v0 = hole[0];
+            for i in 1..(hole.len() - 1) {
+                let mut t = [v0, hole[i], hole[i + 1]];
+                let a = tri_area2(&m.uvs, t[0], t[1], t[2]);
+                if (want_pos && a < 0.0) || (!want_pos && a > 0.0) {
+                    t.swap(1, 2);
+                }
+                m.indices.extend_from_slice(&t);
+                tris_added += 1;
+            }
+        }
+    }
+
+    if let Some(ds) = double_sided {
+        if ds {
+            m.flags |= ayatsuri_format::model::flags::DOUBLE_SIDED;
+        } else {
+            m.flags &= !ayatsuri_format::model::flags::DOUBLE_SIDED;
+        }
+    }
+
+    json!({
+        "id": m.id,
+        "flipped_fixed": flipped_fixed,
+        "triangles_added": tris_added,
+        "after": analyze_topology(m)
     })
 }
